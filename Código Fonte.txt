@@ -1,0 +1,443 @@
+Código Fonte 
+=============ATENCAO=============
+A IDE utilizada foi a o GDBonline 
+COMO rodar ele: copie o código todo a baixo e cole no gdb na linguagem c e de RUN.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <time.h>
+
+/* Limites de seguranca para evitar estouro de buffer e de vetores */
+#define MAX_TEXTO_CARTA 120
+#define MAX_PARES_BANCO 12
+#define MAX_CARTAS_TABULEIRO 24
+
+/* ================= MODULO 1: ESTRUTURAS E BANCO ================= */
+
+/* Modos de jogo disponiveis */
+typedef enum {
+    MODO_PARES_IGUAIS = 1,
+    MODO_DEFINICAO_EXEMPLO = 2
+} ModoJogo;
+
+/* Niveis de dificuldade do jogo */
+typedef enum {
+    NIVEL_FACIL = 1,
+    NIVEL_MEDIO = 2,
+    NIVEL_DIFICIL = 3
+} NivelDificuldade;
+
+/* Estados possiveis de cada carta no tabuleiro */
+typedef enum {
+    ESTADO_OCULTA = 0,
+    ESTADO_REVELADA = 1,
+    ESTADO_ENCONTRADA = 2
+} EstadoCarta;
+
+/* Representa uma carta individual no tabuleiro */
+typedef struct {
+    int id_par;                 /* Identificador que liga duas cartas do mesmo par */
+    char texto[MAX_TEXTO_CARTA];/* Conteudo exibido quando a carta esta visivel */
+    EstadoCarta estado;         /* Estado atual da carta (oculta, revelada ou encontrada) */
+} Carta;
+
+/* Parametros de dificuldade por nivel */
+typedef struct {
+    int total_pares;            /* Quantidade de pares no tabuleiro (total de cartas = pares * 2) */
+    int max_tentativas;         /* Limite maximo de jogadas com erro antes da derrota */
+} ConfigNivel;
+
+/* Par de conteudos (no modo 'Pares iguais', lado_a e lado_b sao identicos) */
+typedef struct {
+    const char *lado_a;
+    const char *lado_b;
+} ParConteudo;
+
+/* Retorna a quantidade de pares e o limite de erros/tentativas de cada nivel */
+ConfigNivel obter_config_nivel(NivelDificuldade nivel) {
+    ConfigNivel cfg = {4, 12}; /* Padrao seguro caso receba valor inesperado */
+
+    switch (nivel) {
+        case NIVEL_FACIL:
+            cfg.total_pares = 4;      /* 8 cartas no tabuleiro */
+            cfg.max_tentativas = 12;
+            break;
+        case NIVEL_MEDIO:
+            cfg.total_pares = 6;      /* 12 cartas no tabuleiro */
+            cfg.max_tentativas = 14;
+            break;
+        case NIVEL_DIFICIL:
+            cfg.total_pares = 8;      /* 16 cartas no tabuleiro */
+            cfg.max_tentativas = 16;
+            break;
+        default:
+            cfg.total_pares = 4;
+            cfg.max_tentativas = 12;
+            break;
+    }
+
+    return cfg;
+}
+
+/* Carrega os pares do banco conforme o modo escolhido, respeitando a capacidade */
+int carregar_banco_pares(ModoJogo modo, ParConteudo destino[], int capacidade_maxima) {
+    static const ParConteudo banco_pares_iguais[MAX_PARES_BANCO] = {
+        {"{ }", "{ }"},
+        {"[ ]", "[ ]"},
+        {"&&", "&&"},
+        {"||", "||"},
+        {"==", "=="},
+        {"!=", "!="},
+        {"++", "++"},
+        {"->", "->"},
+        {"<<", "<<"},
+        {">>", ">>"},
+        {"*ptr", "*ptr"},
+        {"\\0", "\\0"}
+    };
+
+    static const ParConteudo banco_def_exemplo[MAX_PARES_BANCO] = {
+        {"Def: Condicional simples", "Ex: if (x > 0) { ... }"},
+        {"Def: Laco com contador", "Ex: for (int i = 0; i < n; i++)"},
+        {"Def: Ponteiro desreferenciado", "Ex: *p = 10;"},
+        {"Def: Funcao sem retorno", "Ex: void exibir_menu(void)"},
+        {"Def: Fim de string em C", "Ex: char nome[20] = \"Ana\";"},
+        {"Def: Operador AND logico", "Ex: if (a > 0 && b > 0)"},
+        {"Def: Alocacao dinamica", "Ex: int *v = malloc(n * sizeof(int));"},
+        {"Def: Estrutura de dados", "Ex: struct Carta { int id; };"},
+        {"Def: Resto da divisao inteira", "Ex: int resto = 10 % 3;"},
+        {"Def: Constante simbolica", "Ex: #define TAM 50"},
+        {"Def: Passagem por referencia", "Ex: alterar(&valor);"},
+        {"Def: Laco pos-testado", "Ex: do { ... } while (cond);"}
+    };
+
+    /* Seleciona o banco de acordo com o modo de jogo */
+    const ParConteudo *origem = (modo == MODO_DEFINICAO_EXEMPLO)
+                                   ? banco_def_exemplo
+                                   : banco_pares_iguais;
+
+    /* Garante que nao ultrapasse o limite do vetor destino nem o tamanho do banco */
+    int limite = capacidade_maxima;
+    if (limite > MAX_PARES_BANCO) {
+        limite = MAX_PARES_BANCO;
+    }
+
+    for (int i = 0; i < limite; i++) {
+        destino[i] = origem[i];
+    }
+
+    return limite;
+}
+
+/* ================= MODULO 2: GERACAO E EMBARALHAMENTO ================= */
+
+/* Copia strings com seguranca usando snprintf para evitar overflow */
+static void copiar_texto_seguro(char *destino, size_t tam_destino, const char *origem) {
+    if (tam_destino == 0) {
+        return;
+    }
+    if (origem == NULL) {
+        destino[0] = '\0';
+        return;
+    }
+    snprintf(destino, tam_destino, "%s", origem);
+}
+
+/* Cria o baralho com base no modo e nivel, inicializa oculto e embaralha (Fisher-Yates) */
+int gerar_e_embaralhar_tabuleiro(
+    Carta tabuleiro[],
+    int capacidade_tabuleiro,
+    ModoJogo modo,
+    ConfigNivel cfg
+) {
+    int total_cartas = cfg.total_pares * 2;
+
+    /* Valida capacidade do vetor antes de popular */
+    if (total_cartas <= 0 || total_cartas > capacidade_tabuleiro || total_cartas > MAX_CARTAS_TABULEIRO) {
+        return 0;
+    }
+
+    ParConteudo pares[MAX_PARES_BANCO];
+    int carregados = carregar_banco_pares(modo, pares, cfg.total_pares);
+    if (carregados < cfg.total_pares) {
+        return 0;
+    }
+
+    /* Preenche as duas cartas de cada par com o mesmo id_par */
+    int idx = 0;
+    for (int p = 0; p < cfg.total_pares; p++) {
+        const char *texto_1 = pares[p].lado_a;
+        const char *texto_2 = (modo == MODO_DEFINICAO_EXEMPLO) ? pares[p].lado_b : pares[p].lado_a;
+
+        tabuleiro[idx].id_par = p + 1;
+        tabuleiro[idx].estado = ESTADO_OCULTA;
+        copiar_texto_seguro(tabuleiro[idx].texto, MAX_TEXTO_CARTA, texto_1);
+        idx++;
+
+        tabuleiro[idx].id_par = p + 1;
+        tabuleiro[idx].estado = ESTADO_OCULTA;
+        copiar_texto_seguro(tabuleiro[idx].texto, MAX_TEXTO_CARTA, texto_2);
+        idx++;
+    }
+
+    /* Algoritmo de embaralhamento Fisher-Yates do fim para o inicio */
+    for (int i = total_cartas - 1; i > 0; i--) {
+        int j = rand() % (i + 1);
+        Carta temp = tabuleiro[i];
+        tabuleiro[i] = tabuleiro[j];
+        tabuleiro[j] = temp;
+    }
+
+    return total_cartas;
+}
+
+/* ================= MODULO 3: INTERFACE E VALIDACAO ================= */
+
+/* Limpa caracteres restantes no buffer de entrada (ex.: letras ou sobras de linha) */
+static void limpar_buffer_entrada(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) {
+        /* Descarta caracteres ate a quebra de linha ou EOF */
+    }
+}
+
+/* Exibe o tabuleiro respeitando o estado de cada carta */
+void exibir_tabuleiro(const Carta tabuleiro[], int total_cartas) {
+    printf("\n--- TABULEIRO ---\n");
+    for (int i = 0; i < total_cartas; i++) {
+        if (tabuleiro[i].estado == ESTADO_ENCONTRADA) {
+            printf("[%02d] [OK] %s\n", i + 1, tabuleiro[i].texto);
+        } else if (tabuleiro[i].estado == ESTADO_REVELADA) {
+            printf("[%02d] [ABERTA] %s\n", i + 1, tabuleiro[i].texto);
+        } else {
+            printf("[%02d] [ ?? ]\n", i + 1);
+        }
+    }
+    printf("-----------------\n");
+}
+
+/* Le e valida a escolha de uma carta (1..total_cartas), bloqueando repeticao e cartas ja resolvidas */
+int ler_posicao_valida(
+    const Carta tabuleiro[],
+    int total_cartas,
+    int indice_ja_escolhido,
+    const char *rotulo_escolha
+) {
+    int escolha = 0;
+
+    while (true) {
+        printf("Escolha a %s carta (1 a %d): ", rotulo_escolha, total_cartas);
+
+        if (scanf("%d", &escolha) != 1) {
+            limpar_buffer_entrada();
+            printf("Entrada invalida! Digite apenas um numero.\n");
+            continue;
+        }
+        limpar_buffer_entrada();
+
+        if (escolha < 1 || escolha > total_cartas) {
+            printf("Posicao fora do intervalo! Use entre 1 e %d.\n", total_cartas);
+            continue;
+        }
+
+        int indice = escolha - 1;
+
+        if (tabuleiro[indice].estado == ESTADO_ENCONTRADA) {
+            printf("Essa carta ja foi encontrada! Escolha outra.\n");
+            continue;
+        }
+
+        if (indice == indice_ja_escolhido) {
+            printf("Voce ja escolheu essa mesma carta! Escolha outra.\n");
+            continue;
+        }
+
+        return indice;
+    }
+}
+
+/* ================= MODULO 4: PAREAMENTO, PONTUACAO E FIM ================= */
+
+/* Guarda o progresso e o estado de encerramento da partida */
+typedef struct {
+    int pares_encontrados;
+    int total_pares;
+    int tentativas_usadas;
+    int max_tentativas;
+    int pontuacao;
+    bool jogo_encerrado;
+    bool vitoria;
+} EstadoJogo;
+
+/* Inicializa os contadores da partida a partir da configuracao do nivel */
+EstadoJogo iniciar_estado_jogo(ConfigNivel cfg) {
+    EstadoJogo estado;
+    estado.pares_encontrados = 0;
+    estado.total_pares = cfg.total_pares;
+    estado.tentativas_usadas = 0;
+    estado.max_tentativas = cfg.max_tentativas;
+    estado.pontuacao = 0;
+    estado.jogo_encerrado = false;
+    estado.vitoria = false;
+    return estado;
+}
+
+/* Compara duas cartas pelo id_par, atualiza placar/tentativas e verifica vitoria ou derrota */
+void avaliar_jogada(Carta tabuleiro[], int idx1, int idx2, EstadoJogo *estado) {
+    if (estado == NULL || estado->jogo_encerrado) {
+        return;
+    }
+
+    tabuleiro[idx1].estado = ESTADO_REVELADA;
+    tabuleiro[idx2].estado = ESTADO_REVELADA;
+
+    if (tabuleiro[idx1].id_par == tabuleiro[idx2].id_par) {
+        /* Acerto: mantem cartas marcadas como encontradas e soma pontos */
+        tabuleiro[idx1].estado = ESTADO_ENCONTRADA;
+        tabuleiro[idx2].estado = ESTADO_ENCONTRADA;
+        estado->pares_encontrados++;
+        estado->pontuacao += 100;
+        printf("\nPar encontrado! (+100 pontos)\n");
+
+        if (estado->pares_encontrados >= estado->total_pares) {
+            estado->jogo_encerrado = true;
+            estado->vitoria = true;
+        }
+    } else {
+        /* Erro: registra tentativa, aplica penalidade sem deixar pontos negativos e oculta novamente */
+        estado->tentativas_usadas++;
+        if (estado->pontuacao >= 20) {
+            estado->pontuacao -= 20;
+        } else {
+            estado->pontuacao = 0;
+        }
+        printf("\nNao formam par! (-20 pontos)\n");
+
+        tabuleiro[idx1].estado = ESTADO_OCULTA;
+        tabuleiro[idx2].estado = ESTADO_OCULTA;
+
+        if (estado->tentativas_usadas >= estado->max_tentativas) {
+            estado->jogo_encerrado = true;
+            estado->vitoria = false;
+        }
+    }
+}
+
+/* ================= MODULO 5: FLUXO PRINCIPAL E REPETICAO ================= */
+
+/* Le uma opcao numerica dentro de um intervalo fechado [min_op, max_op] */
+static int ler_opcao_menu(const char *titulo, int min_op, int max_op) {
+    int op = 0;
+
+    while (true) {
+        printf("\n%s (%d a %d): ", titulo, min_op, max_op);
+        if (scanf("%d", &op) != 1) {
+            limpar_buffer_entrada();
+            printf("Entrada invalida! Digite um numero.\n");
+            continue;
+        }
+        limpar_buffer_entrada();
+
+        if (op < min_op || op > max_op) {
+            printf("Opcao fora do intervalo! Escolha entre %d e %d.\n", min_op, max_op);
+            continue;
+        }
+
+        return op;
+    }
+}
+
+/* Mostra placar de pares, erros/tentativas e pontuacao atual */
+static void exibir_status_partida(const EstadoJogo *estado) {
+    printf("\nPares: %d/%d | Erros/Tentativas: %d/%d | Pontos: %d\n",
+           estado->pares_encontrados,
+           estado->total_pares,
+           estado->tentativas_usadas,
+           estado->max_tentativas,
+           estado->pontuacao);
+}
+
+/* Executa uma partida completa do inicio ao fim */
+static void jogar_partida(ModoJogo modo, NivelDificuldade nivel) {
+    Carta tabuleiro[MAX_CARTAS_TABULEIRO];
+    ConfigNivel cfg = obter_config_nivel(nivel);
+    int total_cartas = gerar_e_embaralhar_tabuleiro(tabuleiro, MAX_CARTAS_TABULEIRO, modo, cfg);
+
+    if (total_cartas <= 0) {
+        printf("Erro ao inicializar o tabuleiro.\n");
+        return;
+    }
+
+    EstadoJogo estado = iniciar_estado_jogo(cfg);
+
+    while (!estado.jogo_encerrado) {
+        exibir_status_partida(&estado);
+        exibir_tabuleiro(tabuleiro, total_cartas);
+
+        int idx1 = ler_posicao_valida(tabuleiro, total_cartas, -1, "1a");
+        tabuleiro[idx1].estado = ESTADO_REVELADA;
+        exibir_tabuleiro(tabuleiro, total_cartas);
+
+        int idx2 = ler_posicao_valida(tabuleiro, total_cartas, idx1, "2a");
+        tabuleiro[idx2].estado = ESTADO_REVELADA;
+        exibir_tabuleiro(tabuleiro, total_cartas);
+
+        avaliar_jogada(tabuleiro, idx1, idx2, &estado);
+    }
+
+    exibir_status_partida(&estado);
+    exibir_tabuleiro(tabuleiro, total_cartas);
+
+    if (estado.vitoria) {
+        printf("\nParabens! Voce encontrou todos os pares e venceu!\n");
+    } else {
+        printf("\nFim de jogo! O limite de tentativas/erros foi atingido.\n");
+    }
+}
+
+/* Pergunta ao jogador se deseja iniciar outra partida */
+static bool perguntar_jogar_novamente(void) {
+    char resposta = '\0';
+
+    while (true) {
+        printf("\nDeseja jogar novamente? (s/n): ");
+        if (scanf(" %c", &resposta) != 1) {
+            limpar_buffer_entrada();
+            printf("Entrada invalida! Digite 's' ou 'n'.\n");
+            continue;
+        }
+        limpar_buffer_entrada();
+
+        if (resposta == 's' || resposta == 'S') {
+            return true;
+        }
+        if (resposta == 'n' || resposta == 'N') {
+            return false;
+        }
+        printf("Opcao invalida! Digite 's' para sim ou 'n' para nao.\n");
+    }
+}
+
+/* Ponto de entrada: inicializa a semente aleatoria e controla o loop de partidas */
+int main(void) {
+    srand((unsigned int)time(NULL));
+
+    do {
+        printf("\n=== JOGO DA MEMORIA DO PROGRAMADOR ===\n");
+        printf("1 - Pares iguais\n");
+        printf("2 - Definicao e exemplos\n");
+        ModoJogo modo = (ModoJogo)ler_opcao_menu("Escolha o modo", 1, 2);
+
+        printf("\n1 - Facil\n");
+        printf("2 - Medio\n");
+        printf("3 - Dificil\n");
+        NivelDificuldade nivel = (NivelDificuldade)ler_opcao_menu("Escolha o nivel", 1, 3);
+
+        jogar_partida(modo, nivel);
+    } while (perguntar_jogar_novamente());
+
+    printf("\nObrigado por jogar!\n");
+    return 0;
+}
